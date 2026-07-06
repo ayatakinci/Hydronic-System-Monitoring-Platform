@@ -1,0 +1,107 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: hydronic
+      POSTGRES_PASSWORD: hydronic_dev_password
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hydronic"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ingestion:
+    build:
+      context: .
+      dockerfile: src/Services/Ingestion/Ingestion.Api/Dockerfile
+    environment:
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Username: guest
+      RabbitMq__Password: guest
+    ports:
+      - "5081:8080"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  telemetry:
+    build:
+      context: .
+      dockerfile: src/Services/Telemetry/Telemetry.Api/Dockerfile
+    environment:
+      ConnectionStrings__TelemetryDb: "Host=postgres;Port=5432;Database=telemetry_db;Username=hydronic;Password=hydronic_dev_password"
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Username: guest
+      RabbitMq__Password: guest
+    ports:
+      - "5082:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  alerting:
+    build:
+      context: .
+      dockerfile: src/Services/Alerting/Alerting.Api/Dockerfile
+    environment:
+      ConnectionStrings__AlertingDb: "Host=postgres;Port=5432;Database=alerting_db;Username=hydronic;Password=hydronic_dev_password"
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Username: guest
+      RabbitMq__Password: guest
+    ports:
+      - "5083:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  gateway:
+    build:
+      context: .
+      dockerfile: src/Services/Gateway/Gateway.Api/Dockerfile
+    environment:
+      Frontend__Origin: "http://localhost:3000"
+      Services__TelemetryBaseUrl: "http://telemetry:8080"
+      Services__AlertingBaseUrl: "http://alerting:8080"
+      ReverseProxy__Clusters__telemetry-cluster__Destinations__destination1__Address: "http://telemetry:8080/"
+      ReverseProxy__Clusters__alerting-cluster__Destinations__destination1__Address: "http://alerting:8080/"
+      ReverseProxy__Clusters__ingestion-cluster__Destinations__destination1__Address: "http://ingestion:8080/"
+    ports:
+      - "8080:8080"
+    depends_on:
+      - telemetry
+      - alerting
+      - ingestion
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_GATEWAY_URL: "http://localhost:8080"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - gateway
+
+volumes:
+  postgres_data:
